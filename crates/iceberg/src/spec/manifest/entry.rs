@@ -116,11 +116,20 @@ impl ManifestEntry {
             self.sequence_number = Some(snapshot_entry.sequence_number);
         }
 
-        if self.file_sequence_number.is_none()
-            && (self.status == ManifestStatus::Added
-                || snapshot_entry.sequence_number == INITIAL_SEQUENCE_NUMBER)
-        {
-            self.file_sequence_number = Some(snapshot_entry.sequence_number);
+        if self.file_sequence_number.is_none() {
+            if self.status == ManifestStatus::Added
+                || snapshot_entry.sequence_number == INITIAL_SEQUENCE_NUMBER
+            {
+                self.file_sequence_number = Some(snapshot_entry.sequence_number);
+            } else {
+                // Existing/Deleted entries whose file_sequence_number was dropped by an
+                // upstream rewrite (e.g. Spark rewriteManifests, which does not always
+                // preserve it) fall back to the file's data sequence number — equal to
+                // its file sequence number at add time. Without this, re-committing such
+                // a manifest fails the writer's "Existing or Deleted should have sequence
+                // number" validation. Matches Java Iceberg's tolerance.
+                self.file_sequence_number = self.sequence_number;
+            }
         }
     }
 
@@ -642,4 +651,73 @@ pub(super) fn manifest_schema_v1(partition_type: &StructType) -> Result<AvroSche
     ];
     let schema = Schema::builder().with_fields(fields).build()?;
     schema_to_avro_schema("manifest_entry", &schema)
+}
+
+#[cfg(test)]
+mod inherit_tests {
+    use super::*;
+    use crate::spec::{DataFileBuilder, DataFileFormat, ManifestContentType, Struct};
+
+    fn manifest_file(sequence_number: i64) -> ManifestFile {
+        ManifestFile {
+            manifest_path: "test.avro".to_string(),
+            manifest_length: 0,
+            partition_spec_id: 0,
+            content: ManifestContentType::Data,
+            sequence_number,
+            min_sequence_number: 0,
+            added_snapshot_id: 42,
+            added_files_count: Some(0),
+            existing_files_count: Some(1),
+            deleted_files_count: Some(0),
+            added_rows_count: Some(0),
+            existing_rows_count: Some(0),
+            deleted_rows_count: Some(0),
+            partitions: None,
+            key_metadata: None,
+            first_row_id: None,
+        }
+    }
+
+    fn existing_entry(
+        sequence_number: Option<i64>,
+        file_sequence_number: Option<i64>,
+    ) -> ManifestEntry {
+        ManifestEntry {
+            status: ManifestStatus::Existing,
+            snapshot_id: Some(1),
+            sequence_number,
+            file_sequence_number,
+            data_file: DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path("x.parquet".to_string())
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(1)
+                .record_count(1)
+                .partition_spec_id(0)
+                .partition(Struct::empty())
+                .build()
+                .unwrap(),
+        }
+    }
+
+    // An Existing entry whose file_sequence_number was dropped by an upstream rewrite
+    // (e.g. Spark rewriteManifests) must inherit it from its own data sequence number,
+    // so it can be re-committed without tripping the writer's "Existing or Deleted
+    // should have sequence number" validation.
+    #[test]
+    fn existing_entry_null_file_seq_inherits_data_seq() {
+        let mut entry = existing_entry(Some(5), None);
+        entry.inherit_data(&manifest_file(17628));
+        assert_eq!(entry.sequence_number, Some(5));
+        assert_eq!(entry.file_sequence_number, Some(5));
+    }
+
+    // A present file_sequence_number is left untouched.
+    #[test]
+    fn existing_entry_present_file_seq_unchanged() {
+        let mut entry = existing_entry(Some(5), Some(7));
+        entry.inherit_data(&manifest_file(17628));
+        assert_eq!(entry.file_sequence_number, Some(7));
+    }
 }
